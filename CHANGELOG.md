@@ -3,6 +3,20 @@
 All notable changes to this project.
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
+## [1.4.6] - 2026-12-27
+
+### Added
+- Spam filter: a message collects points for signs of an advertisement (links to
+  free pages and short links, "earn $…", capitals, a famous company name, nobody
+  touched the page). From 3 points on it is not stored and not mailed. The sender
+  is told why and can write it again without links or by email.
+- The Enquiries list says how many advertisements were stopped. Only the number
+  is kept.
+
+### Changed
+- A doubtful message that still gets through no longer triggers a confirmation
+  email. Those went to invented addresses and came back undelivered.
+
 ## [1.4.5] - 2026-10-26
 
 ### Fixed

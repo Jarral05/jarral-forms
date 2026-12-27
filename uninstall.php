@@ -23,6 +23,8 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
  *
  * What is safe to clear: the temporary rate-limit and form-state entries.
  */
+delete_option( 'jdf_spam_stopped' );
+
 global $wpdb;
 
 $wpdb->query(

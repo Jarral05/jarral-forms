@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Jarral Forms
  * Description:       Contact form with nonce protection, honeypot, timing trap, rate limiting and full sanitisation. Stores every enquiry and emails you.
- * Version:     1.4.5
+ * Version:     1.4.6
  * Requires at least: 6.4
  * Requires PHP:      8.0
  * Update URI:        https://github.com/Jarral05/jarral-forms
@@ -19,6 +19,7 @@
  *   Nonce        -> cross-site request forgery
  *   Honeypot     -> bots that fill every field
  *   Timing trap  -> bots that submit in under three seconds
+ *   Spam score   -> advertisements that got past the traps
  *   Rate limit   -> flooding your inbox and database
  *   Sanitisation -> SQL injection and stored XSS
  *   Escaping     -> XSS when you read the enquiry in the admin
@@ -30,7 +31,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'JDF_VERSION', '1.4.5' );
+define( 'JDF_VERSION', '1.4.6' );
 
 /* =========================================================================
    0. CONFIGURATION
@@ -147,6 +148,43 @@ function jdf_clean_estimate( $service, $range, $extras ) {
 		return array( '', '', '' );
 	}
 	return array( $service, $range, $extras );
+}
+
+/**
+ * How much a message looks like an advertisement. From 3 points on it is not
+ * stored and not mailed; the sender is asked to write it without links.
+ *
+ * No single sign is enough: a client may well send one link, write in
+ * capitals or have JavaScript switched off.
+ *
+ * @param string $email   Sender's address.
+ * @param string $company Company.
+ * @param string $message The message.
+ * @param bool   $touched Whether a key, finger or mouse was used on the page.
+ * @return int
+ */
+function jdf_spam_score( $email, $company, $message, $touched ) {
+	$score = $touched ? 0 : 2;
+
+	if ( preg_match( '#https?://|\bwww\.#i', $message ) ) {
+		++$score;
+	}
+	// Free pages, chat invitations and short links that hide where they lead.
+	if ( preg_match( '#(?<![\w-])(telegra\.ph|t\.me|telegram\.me|bit\.ly|tinyurl\.com|cutt\.ly|goo\.su|is\.gd|rb\.gy|shorturl\.at)/#i', $message ) ) {
+		$score += 3;
+	}
+	if ( preg_match( '/\b(earn(ing)?s?|win|won|profit|passive income)\b[^.!?\n]{0,40}[$€£]\s?\d|\b(casino|viagra|cialis|dofollow|guest posts?|backlinks|forex signals|escorts?)\b/iu', $message ) ) {
+		$score += 2;
+	}
+	$letters = preg_replace( '/\P{L}+/u', '', preg_replace( '#https?://\S+#i', '', $message ) );
+	if ( mb_strlen( (string) $letters ) >= 20 && mb_strlen( preg_replace( '/\P{Lu}+/u', '', $letters ) ) > 0.6 * mb_strlen( $letters ) ) {
+		++$score;
+	}
+	// The same bots give a famous name as their company.
+	if ( preg_match( '/^(google|facebook|amazon|microsoft|apple|youtube|instagram)$/i', trim( $company ), $m ) && ! preg_match( '/@' . $m[1] . '\.com$/i', $email ) ) {
+		++$score;
+	}
+	return $score;
 }
 
 /* =========================================================================
@@ -284,6 +322,9 @@ function jd_render_contact_form( $args = array() ) {
 		<?php // Timing trap: records when the page was served. ?>
 		<input type="hidden" name="jdf_time" value="<?php echo esc_attr( (string) time() ); ?>">
 
+		<?php // Filled in by the script under the form once someone types, taps or clicks. ?>
+		<input type="hidden" name="jdf_touched" value="">
+
 		<?php // Honeypot: invisible to people, irresistible to bots. ?>
 		<div class="jdf-hp" aria-hidden="true">
 			<label for="jdf_website">Leave this empty</label>
@@ -386,6 +427,9 @@ function jd_render_contact_form( $args = array() ) {
 		</div>
 	</form>
 	<?php
+	// Most bots post the form without a hand on it. Nothing about the visitor
+	// is recorded, only that a key, finger or mouse was used on this page.
+	wp_print_inline_script_tag( "['input','keydown','pointerdown'].forEach(function(n){addEventListener(n,function(){document.querySelectorAll('[name=jdf_touched]').forEach(function(f){f.value='1'})},{once:true,capture:true})});" );
 }
 
 /* =========================================================================
@@ -492,6 +536,19 @@ function jdf_handle_submit() {
 		jdf_bounce( $key, $errors, $old, $back );
 	}
 
+	// --- Guard 5: advertisements. The sender is told, so that a real client
+	// who was taken for a bot knows what to do.
+	$spam = jdf_spam_score( $email, $company, $message, ! empty( $_POST['jdf_touched'] ) );
+	if ( $spam >= 3 ) {
+		update_option( 'jdf_spam_stopped', (int) get_option( 'jdf_spam_stopped', 0 ) + 1, false );
+		$errors['message'] = sprintf(
+			/* translators: %s: email address */
+			__( 'My spam filter took this for an advertisement, so it was not sent. Please write it without links, or email me at %s.', 'jarral-forms' ),
+			JDF_FROM_EMAIL
+		);
+		jdf_bounce( $key, $errors, $old, $back );
+	}
+
 	// --- Store it. -------------------------------------------------------
 	$post_id = wp_insert_post(
 		array(
@@ -532,7 +589,11 @@ function jdf_handle_submit() {
 	// Yours first. If the client confirmation fails for any reason, the lead
 	// is already saved and you have already been told about it.
 	jdf_notify( $meta );
-	jdf_notify_client( $meta );
+	// A confirmation to an invented address comes back undelivered and makes
+	// this domain look like a spammer, so a doubtful message gets none.
+	if ( $spam < 2 ) {
+		jdf_notify_client( $meta );
+	}
 
 	set_transient( $key, array( 'status' => 'ok' ), 60 );
 	wp_safe_redirect( jdf_return_url( $back, 'sent' ) );
@@ -982,6 +1043,19 @@ function jdf_column_content( $col, $id ) {
 	}
 }
 add_action( 'manage_jd_enquiry_posts_custom_column', 'jdf_column_content', 10, 2 );
+
+/**
+ * Say above the Enquiries list how many advertisements were stopped.
+ */
+function jdf_spam_notice() {
+	$screen  = get_current_screen();
+	$stopped = (int) get_option( 'jdf_spam_stopped', 0 );
+	if ( $stopped && $screen && 'edit-jd_enquiry' === $screen->id ) {
+		/* translators: %s: number of messages */
+		echo '<div class="notice notice-info"><p>' . esc_html( sprintf( _n( 'The spam filter has stopped %s advertisement.', 'The spam filter has stopped %s advertisements.', $stopped, 'jarral-forms' ), number_format_i18n( $stopped ) ) ) . '</p></div>';
+	}
+}
+add_action( 'admin_notices', 'jdf_spam_notice' );
 
 /* =========================================================================
    6. SHORTCODE
