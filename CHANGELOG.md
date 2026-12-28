@@ -3,6 +3,20 @@
 All notable changes to this project.
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
+## [1.4.7] - 2026-12-28
+
+### Added
+- One automatic follow-up per enquiry. Click "I have answered" on the enquiry
+  and, if you don't stop it, one email asks after 3 days (never on a weekend)
+  whether your answer arrived. You are told a day before, with a link to stop
+  it. Nothing is sent without that click.
+- It stops by itself when the same address sends the form again, and an enquiry
+  in the bin gets nothing.
+- Your notification email links to the enquiry, and the Enquiries list has a
+  Follow-up column.
+- `JDF_FOLLOWUP_DAYS` in `wp-config.php` changes the number of days; 0 turns
+  it off.
+
 ## [1.4.6] - 2026-12-27
 
 ### Added

@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Jarral Forms
  * Description:       Contact form with nonce protection, honeypot, timing trap, rate limiting and full sanitisation. Stores every enquiry and emails you.
- * Version:     1.4.6
+ * Version:     1.4.7
  * Requires at least: 6.4
  * Requires PHP:      8.0
  * Update URI:        https://github.com/Jarral05/jarral-forms
@@ -31,7 +31,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'JDF_VERSION', '1.4.6' );
+define( 'JDF_VERSION', '1.4.7' );
 
 /* =========================================================================
    0. CONFIGURATION
@@ -61,6 +61,11 @@ if ( ! defined( 'JDF_AUTOREPLY' ) ) {
 // Change it in one place and every message that mentions it follows.
 if ( ! defined( 'JDF_REPLY_WINDOW' ) ) {
 	define( 'JDF_REPLY_WINDOW', 'twelve hours' );
+}
+
+// Days between "I have answered" and the one automatic follow-up. 0 = off.
+if ( ! defined( 'JDF_FOLLOWUP_DAYS' ) ) {
+	define( 'JDF_FOLLOWUP_DAYS', 3 );
 }
 
 /* =========================================================================
@@ -588,7 +593,9 @@ function jdf_handle_submit() {
 	// --- Email yourself. -------------------------------------------------
 	// Yours first. If the client confirmation fails for any reason, the lead
 	// is already saved and you have already been told about it.
-	jdf_notify( $meta );
+	jdf_notify( $meta, $post_id );
+	// Someone who writes again is not silent, so nothing may ask if they are.
+	jdf_followup_cancel_for( $email );
 	// A confirmation to an invented address comes back undelivered and makes
 	// this domain look like a spammer, so a doubtful message gets none.
 	if ( $spam < 2 ) {
@@ -631,9 +638,10 @@ function jdf_bounce( $key, $errors, $old, $back ) {
  * address makes your mail fail SPF and land in spam, which is how people
  * lose leads without ever knowing.
  *
- * @param array $m Meta values.
+ * @param array $m  Meta values.
+ * @param int   $id Enquiry, for the link to its page.
  */
-function jdf_notify( $m ) {
+function jdf_notify( $m, $id = 0 ) {
 
 	$to     = apply_filters( 'jdf_notify_email', get_option( 'admin_email' ) );
 	$domain = wp_parse_url( home_url(), PHP_URL_HOST );
@@ -685,6 +693,13 @@ function jdf_notify( $m ) {
 	$lines[] = '';
 	$lines[] = $m['_jdf_message'];
 
+	if ( $id && JDF_FOLLOWUP_DAYS > 0 ) {
+		$lines[] = '';
+		$lines[] = '--- AFTER YOU HAVE ANSWERED ---';
+		$lines[] = 'Open this page and click "I have answered". If they stay silent, one follow-up goes out by itself:';
+		$lines[] = jdf_enquiry_url( $id );
+	}
+
 	// wp_mail() splits Reply-To on commas, so a comma in the name could add
 	// a second address to your reply.
 	$reply_name = trim( str_replace( array( ',', ';', '"', '<', '>' ), ' ', $m['_jdf_name'] ) );
@@ -731,9 +746,10 @@ function jdf_html_content_type() {
  *
  * @param string $body      Inner HTML.
  * @param string $preheader The grey line shown after the subject in inboxes.
+ * @param string $note      Why they get this email, after "You sent an enquiry".
  * @return string
  */
-function jdf_email_shell( $body, $preheader = '' ) {
+function jdf_email_shell( $body, $preheader = '', $note = 'This is a one-off confirmation, not a mailing list, and you have not been subscribed to anything.' ) {
 
 	$pine = '#14453A';
 	$bone = '#F7F7F4';
@@ -806,7 +822,8 @@ function jdf_email_shell( $body, $preheader = '' ) {
 		<span style="font-size:12px;">
 			You are receiving this because you sent an enquiry through
 			<?php echo esc_html( wp_parse_url( home_url(), PHP_URL_HOST ) ); ?>.
-			This is a one-off confirmation, not a mailing list, and you have not been subscribed to anything.
+			<?php echo esc_html( $note ); ?>
+
 		</span>
 	</td></tr>
 
@@ -837,11 +854,7 @@ function jdf_notify_client( $m ) {
 	$tint  = '#E4EDE8';
 	$soft  = '#4A524C';
 
-	// First name only. "Hello Jane Whitfield" reads like a database wrote it.
-	// Only a plain name is repeated, never text someone could aim at a stranger.
-	$first = trim( (string) strtok( (string) $m['_jdf_name'], ' ' ) );
-	$first = preg_match( "/^\p{L}[\p{L}'\-]{0,29}$/u", $first ) ? $first : 'there';
-
+	$first  = jdf_first_name( $m['_jdf_name'] );
 	$window = JDF_REPLY_WINDOW;
 
 	$b  = '<p style="margin:0 0 16px;font-size:20px;font-weight:600;line-height:1.3;">';
@@ -907,6 +920,32 @@ function jdf_notify_client( $m ) {
 	$preheader = sprintf( 'I have your message and will reply within %s.', $window );
 	$html      = jdf_email_shell( $b, $preheader );
 
+	jdf_mail_client( $m['_jdf_email'], sprintf( 'Your enquiry — %s', get_bloginfo( 'name' ) ), $html );
+}
+
+/**
+ * The name to greet someone with. "Hello Jane Whitfield" reads like a database
+ * wrote it. Only a plain name is repeated, never text someone could aim at a
+ * stranger.
+ *
+ * @param string $name Name as typed.
+ * @return string
+ */
+function jdf_first_name( $name ) {
+	$first = trim( (string) strtok( (string) $name, ' ' ) );
+	return preg_match( "/^\p{L}[\p{L}'\-]{0,29}$/u", $first ) ? $first : 'there';
+}
+
+/**
+ * Send one designed email to a client.
+ *
+ * @param string $to      Address.
+ * @param string $subject Subject.
+ * @param string $html    Complete email from jdf_email_shell().
+ * @return bool Whether it was handed over for sending.
+ */
+function jdf_mail_client( $to, $subject, $html ) {
+
 	$headers = array(
 		'From: ' . JDF_FROM_NAME . ' <' . JDF_FROM_EMAIL . '>',
 		'Reply-To: ' . JDF_FROM_NAME . ' <' . JDF_FROM_EMAIL . '>',
@@ -918,13 +957,263 @@ function jdf_notify_client( $m ) {
 	 * on this site into text/html, which shows raw markup to the recipient.
 	 */
 	add_filter( 'wp_mail_content_type', 'jdf_html_content_type' );
-	wp_mail(
-		$m['_jdf_email'],
-		sprintf( 'Your enquiry — %s', get_bloginfo( 'name' ) ),
-		$html,
-		$headers
-	);
+	$sent = wp_mail( $to, $subject, $html, $headers );
 	remove_filter( 'wp_mail_content_type', 'jdf_html_content_type' );
+
+	return (bool) $sent;
+}
+
+/* =========================================================================
+   3c. ONE FOLLOW-UP
+
+   Nothing goes out by itself until you click "I have answered" on the enquiry,
+   because the email says that you did. Then, if you don't stop it, one email
+   asks whether your answer arrived. You are told a day before.
+
+   The date is stored with the enquiry and an hourly check looks for dates that
+   have come, so an update or a deactivated plugin cannot lose one.
+
+     _jdf_answered       when you clicked
+     _jdf_followup       when it goes out; gone as soon as it is sent or stopped
+     _jdf_followup_told  that you were told a day before
+     _jdf_followup_done  sent, failed, late or stopped
+   ========================================================================= */
+
+/**
+ * Address of an enquiry's page in the admin. get_edit_post_link() is empty for
+ * the visitor who sends the form, so it is built here.
+ *
+ * @param int $id Enquiry.
+ * @return string
+ */
+function jdf_enquiry_url( $id ) {
+	return admin_url( 'post.php?post=' . (int) $id . '&action=edit' );
+}
+
+/**
+ * When a follow-up goes out: 14:00 UTC, which is morning in America and
+ * afternoon in Europe and the Gulf, never on a Saturday or Sunday.
+ *
+ * @param int $now Timestamp of the click.
+ * @return int
+ */
+function jdf_followup_time( $now ) {
+	$day = strtotime( gmdate( 'Y-m-d', $now + JDF_FOLLOWUP_DAYS * DAY_IN_SECONDS ) . ' 14:00:00 UTC' );
+	while ( (int) gmdate( 'N', $day ) > 5 ) {
+		$day += DAY_IN_SECONDS;
+	}
+	return $day;
+}
+
+/**
+ * Stop a waiting follow-up.
+ *
+ * @param int $id Enquiry.
+ */
+function jdf_followup_cancel( $id ) {
+	if ( delete_post_meta( $id, '_jdf_followup' ) ) {
+		update_post_meta( $id, '_jdf_followup_done', 'stopped' );
+	}
+}
+
+/**
+ * Stop every waiting follow-up to one address.
+ *
+ * @param string $email Address.
+ */
+function jdf_followup_cancel_for( $email ) {
+	$ids = get_posts(
+		array(
+			'post_type'   => 'jd_enquiry',
+			'post_status' => 'private',
+			'numberposts' => -1,
+			'fields'      => 'ids',
+			'meta_query'  => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- a handful of rows.
+				array( 'key' => '_jdf_followup' ),
+				array(
+					'key'   => '_jdf_email',
+					'value' => $email,
+				),
+			),
+		)
+	);
+	array_map( 'jdf_followup_cancel', $ids );
+}
+
+/**
+ * The two buttons on the enquiry page.
+ */
+function jdf_followup_action() {
+
+	$id = isset( $_GET['enquiry'] ) ? absint( $_GET['enquiry'] ) : 0;
+	check_admin_referer( 'jdf_followup_' . $id );
+
+	if ( 'jd_enquiry' !== get_post_type( $id ) || ! current_user_can( 'edit_post', $id ) ) {
+		wp_die( esc_html__( 'You are not allowed to do that.', 'jarral-forms' ), 403 );
+	}
+
+	if ( isset( $_GET['stop'] ) ) {
+		jdf_followup_cancel( $id );
+	} elseif ( JDF_FOLLOWUP_DAYS > 0 && 'sent' !== get_post_meta( $id, '_jdf_followup_done', true ) && ! get_post_meta( $id, '_jdf_followup', true ) ) {
+		update_post_meta( $id, '_jdf_answered', time() );
+		update_post_meta( $id, '_jdf_followup', jdf_followup_time( time() ) );
+		delete_post_meta( $id, '_jdf_followup_told' );
+		delete_post_meta( $id, '_jdf_followup_done' );
+	}
+
+	wp_safe_redirect( jdf_enquiry_url( $id ) );
+	exit;
+}
+add_action( 'admin_post_jdf_followup', 'jdf_followup_action' ); // Signed-in users only.
+
+/**
+ * Keep the hourly check planned.
+ */
+function jdf_followup_schedule() {
+	if ( JDF_FOLLOWUP_DAYS > 0 && ! wp_next_scheduled( 'jdf_followups' ) ) {
+		wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', 'jdf_followups' );
+	}
+}
+add_action( 'init', 'jdf_followup_schedule' );
+
+/**
+ * Take the check off WordPress's list when the plugin is switched off.
+ */
+function jdf_followup_unschedule() {
+	wp_clear_scheduled_hook( 'jdf_followups' );
+}
+register_deactivation_hook( __FILE__, 'jdf_followup_unschedule' );
+
+/**
+ * The hourly check: tell you about tomorrow's follow-ups, send the ones due.
+ */
+function jdf_followup_run() {
+
+	if ( JDF_FOLLOWUP_DAYS < 1 ) {
+		return;
+	}
+
+	$ids = get_posts(
+		array(
+			'post_type'    => 'jd_enquiry',
+			'post_status'  => 'private', // An enquiry in the bin gets nothing.
+			'numberposts'  => 50,
+			'fields'       => 'ids',
+			'meta_key'     => '_jdf_followup', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- a handful of rows.
+			'meta_value'   => time() + DAY_IN_SECONDS, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+			'meta_compare' => '<=',
+			'meta_type'    => 'NUMERIC',
+		)
+	);
+
+	foreach ( $ids as $id ) {
+		$due = (int) get_post_meta( $id, '_jdf_followup', true );
+
+		if ( $due > time() ) {
+			if ( add_post_meta( $id, '_jdf_followup_told', time(), true ) ) {
+				jdf_followup_tell( $id, $due );
+			}
+			continue;
+		}
+
+		// Deleting the date first is the lock: only one run can do it, so
+		// nobody gets the email twice, even when sending fails half-way.
+		if ( ! delete_post_meta( $id, '_jdf_followup' ) ) {
+			continue;
+		}
+
+		// The site was down for days. "Did my answer arrive?" is odd by then.
+		if ( time() - $due > 5 * DAY_IN_SECONDS ) {
+			update_post_meta( $id, '_jdf_followup_done', 'late' );
+			continue;
+		}
+		update_post_meta( $id, '_jdf_followup_done', jdf_followup_send( $id ) ? 'sent' : 'failed' );
+	}
+}
+add_action( 'jdf_followups', 'jdf_followup_run' );
+
+/**
+ * Tell you that a follow-up goes out tomorrow.
+ *
+ * @param int $id  Enquiry.
+ * @param int $due When it goes out.
+ */
+function jdf_followup_tell( $id, $due ) {
+	$name = (string) get_post_meta( $id, '_jdf_name', true );
+	wp_mail(
+		apply_filters( 'jdf_notify_email', get_option( 'admin_email' ) ),
+		sprintf( 'Follow-up to %s goes out soon', $name ),
+		implode(
+			"\n",
+			array(
+				sprintf( 'If you do nothing, %s gets one follow-up on %s.', $name, wp_date( 'l j F, H:i', $due ) ),
+				'',
+				'Have they answered you? Then stop it here:',
+				jdf_enquiry_url( $id ),
+			)
+		),
+		array(
+			'From: ' . get_bloginfo( 'name' ) . ' <' . JDF_FROM_EMAIL . '>',
+			'Content-Type: text/plain; charset=UTF-8',
+		)
+	);
+}
+
+/**
+ * Send the follow-up.
+ *
+ * @param int $id Enquiry.
+ * @return bool
+ */
+function jdf_followup_send( $id ) {
+
+	$email    = (string) get_post_meta( $id, '_jdf_email', true );
+	$answered = (int) get_post_meta( $id, '_jdf_answered', true );
+	if ( ! is_email( $email ) || ! $answered ) {
+		return false;
+	}
+
+	$paragraphs = array(
+		sprintf( 'Hi %s,', jdf_first_name( get_post_meta( $id, '_jdf_name', true ) ) ),
+		sprintf( 'You wrote to me through %1$s, and I sent you an answer on %2$s. Did it reach you?', wp_parse_url( home_url(), PHP_URL_HOST ), wp_date( 'l j F', $answered ) ),
+		'If you can\'t find it, look in your spam folder, or reply to this email and I will send it again.',
+		'If something in it wasn\'t clear, just ask. One line is enough.',
+		'And if now is not the right time, that\'s fine. This is the only follow-up you will get.',
+	);
+
+	$b = '';
+	foreach ( $paragraphs as $p ) {
+		$b .= '<p style="margin:0 0 16px;">' . esc_html( $p ) . '</p>';
+	}
+	$b .= '<p style="margin:22px 0 0;">Mohsin<br><span style="color:#4A524C;font-size:14px;">Jarral Digital</span></p>';
+
+	return jdf_mail_client(
+		$email,
+		sprintf( 'Did my answer reach you? — %s', get_bloginfo( 'name' ) ),
+		jdf_email_shell( $b, 'If you can\'t find it, just reply and I will send it again.', 'This is one automatic follow-up, not a mailing list, and you have not been subscribed to anything.' )
+	);
+}
+
+/**
+ * Where a follow-up stands, in words.
+ *
+ * @param int $id Enquiry.
+ * @return string Empty when you have not clicked yet.
+ */
+function jdf_followup_status( $id ) {
+	$due = (int) get_post_meta( $id, '_jdf_followup', true );
+	if ( $due ) {
+		/* translators: %s: date and time */
+		return sprintf( __( 'Goes out %s', 'jarral-forms' ), wp_date( 'D j M, H:i', $due ) );
+	}
+	$words = array(
+		'sent'    => __( 'Sent', 'jarral-forms' ),
+		'failed'  => __( 'Could not be sent', 'jarral-forms' ),
+		'late'    => __( 'Not sent, it was too late', 'jarral-forms' ),
+		'stopped' => __( 'Stopped', 'jarral-forms' ),
+	);
+	$done = (string) get_post_meta( $id, '_jdf_followup_done', true );
+	return isset( $words[ $done ] ) ? $words[ $done ] : '';
 }
 
 /* =========================================================================
@@ -997,6 +1286,30 @@ function jdf_admin_box_html( $post ) {
 			esc_html__( 'Reply by email', 'jarral-forms' )
 		);
 	}
+
+	if ( JDF_FOLLOWUP_DAYS < 1 ) {
+		return;
+	}
+
+	$status = jdf_followup_status( $post->ID );
+	$link   = wp_nonce_url( admin_url( 'admin-post.php?action=jdf_followup&enquiry=' . $post->ID ), 'jdf_followup_' . $post->ID );
+
+	echo '<h4>' . esc_html__( 'Automatic follow-up', 'jarral-forms' ) . '</h4>';
+	if ( '' !== $status ) {
+		echo '<p><strong>' . esc_html( $status ) . '</strong></p>';
+	}
+	if ( get_post_meta( $post->ID, '_jdf_followup', true ) ) {
+		echo '<p><a class="button" href="' . esc_url( $link . '&stop=1' ) . '">' . esc_html__( 'They replied: stop it', 'jarral-forms' ) . '</a></p>';
+	} elseif ( 'sent' !== get_post_meta( $post->ID, '_jdf_followup_done', true ) ) {
+		echo '<p>' . esc_html(
+			sprintf(
+				/* translators: %d: number of days */
+				__( 'Send your answer first, then click. If they stay silent, one follow-up goes out after %d days. You are told a day before.', 'jarral-forms' ),
+				JDF_FOLLOWUP_DAYS
+			)
+		) . '</p>';
+		echo '<p><a class="button" href="' . esc_url( $link ) . '">' . esc_html__( 'I have answered', 'jarral-forms' ) . '</a></p>';
+	}
 }
 
 /**
@@ -1013,6 +1326,7 @@ function jdf_columns( $cols ) {
 		'jdf_est'    => __( 'Estimate', 'jarral-forms' ),
 		'jdf_budget' => __( 'Budget', 'jarral-forms' ),
 		'jdf_timing' => __( 'Timing', 'jarral-forms' ),
+		'jdf_follow' => __( 'Follow-up', 'jarral-forms' ),
 		'date'       => __( 'Received', 'jarral-forms' ),
 	);
 }
@@ -1040,6 +1354,9 @@ function jdf_column_content( $col, $id ) {
 	}
 	if ( 'jdf_timing' === $col ) {
 		echo esc_html( get_post_meta( $id, '_jdf_timing', true ) );
+	}
+	if ( 'jdf_follow' === $col ) {
+		echo esc_html( jdf_followup_status( $id ) );
 	}
 }
 add_action( 'manage_jd_enquiry_posts_custom_column', 'jdf_column_content', 10, 2 );
